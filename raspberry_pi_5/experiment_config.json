@@ -1,0 +1,7 @@
+{
+  "scripts": {
+    "platform": {
+      "cmd": "python3 platform_monitor.py --cpu --freq --temp --throttle --memory --swap --voltage --disk --network"
+    }
+  }
+}

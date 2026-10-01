@@ -1,0 +1,34 @@
+{
+  "timestamp": "2026-10-01T10:54:46.165315",
+  "os_pretty_name": "Debian GNU/Linux 13 (trixie)",
+  "kernel_release": "6.18.33+rpt-rpi-2712",
+  "architecture": "aarch64",
+  "cpu_count": 4,
+  "governors": [
+    "performance",
+    "performance",
+    "performance",
+    "performance"
+  ],
+  "soc_temp_C": 43.0,
+  "throttled_flags_hex": "0x0",
+  "swap_percent": 0.0,
+  "cpu_percent_per_core": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "cpu_freq_MHz": 2400.0,
+  "memory_percent": 3.5,
+  "core_voltage_V": 0.852,
+  "disk_read_bytes_per_0.5s": 0,
+  "disk_write_bytes_per_0.5s": 0,
+  "net_bytes_sent_per_0.5s": 3450,
+  "net_bytes_recv_per_0.5s": 3240,
+  "workload_cpu_affinity": "No --pid given yet - remember to pin the workload process to specific cores (SS4j) once it starts.",
+  "preflight_violations": [
+    "SoC temperature 43.0C is outside the 45-50C target range - see SS2b"
+  ],
+  "preflight_overridden": true
+}

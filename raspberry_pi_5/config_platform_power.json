@@ -1,0 +1,10 @@
+{
+  "scripts": {
+    "platform": {
+      "cmd": "python3 platform_monitor.py --cpu --freq --temp --throttle --memory --swap --voltage --disk --network"
+    },
+    "power": {
+      "cmd": "current_measurement/ble_env/bin/python3 current_measurement/power_monitor.py"
+    }
+  }
+}
