@@ -1,0 +1,80 @@
+{
+  "platform": "Raspberry Pi 5",
+  "model_match": "Raspberry Pi 5",
+  "cpu_cores": 4,
+
+  "components": [
+    {"id": "camera", "label": "Camera"},
+    {"id": "display", "label": "Display output (HDMI screen)"},
+    {"id": "network_output", "label": "Network output (alerts, streaming)"},
+    {"id": "accelerator", "label": "External accelerator (NPU, AIPU, TPU, ...)",
+     "ask": "How is the accelerator connected?", "options": ["PCIe", "USB", "Other"]},
+    {"id": "bluetooth_device", "label": "Bluetooth device (e.g. external power meter)"}
+  ],
+
+  "checks": [
+    {
+      "id": "governor",
+      "title": "CPU governor",
+      "applies_when": "always",
+      "read": "governors",
+      "expected": "performance",
+      "why": "Load-following governors change the clock with load and add run-to-run variation (guideline SS4l).",
+      "fix": "for c in /sys/devices/system/cpu/cpu[0-3]; do echo performance | sudo tee $c/cpufreq/scaling_governor; done"
+    },
+    {
+      "id": "swap",
+      "title": "Swap use",
+      "applies_when": "always",
+      "read": "swap_percent",
+      "expected_max": 1.0,
+      "why": "Swapped-out memory from earlier work makes the first seconds of a run slower.",
+      "fix": "sudo swapoff -a && sudo swapon -a     (or reboot)"
+    },
+    {
+      "id": "throttle",
+      "title": "Throttle flags",
+      "applies_when": "always",
+      "read": "throttled",
+      "expected": "0x0",
+      "why": "Non-zero flags mean under-voltage or thermal throttling has happened since boot.",
+      "fix": "Check the power supply (5 V / 5 A) and cooling, then reboot to clear the flags."
+    },
+    {
+      "id": "pcie_gen",
+      "title": "PCIe link speed setting",
+      "applies_when": "accelerator:PCIe",
+      "read": "boot_config_pcie_gen",
+      "expected": "3",
+      "why": "The Pi 5 PCIe slot runs at Gen 2 by default; Gen 3 has to be enabled in the boot config.",
+      "fix": "Add the line 'dtparam=pciex1_gen=3' under [all] in /boot/firmware/config.txt, then reboot."
+    }
+  ],
+
+  "background_processes": {
+    "sample_seconds": 3,
+    "cpu_threshold_percent": 2.0,
+    "remote_access": ["sshd", "sshd-session", "tailscaled", "tailscale", "wayvnc", "vncserver-x11-core", "vncserver-x11", "Xvnc", "rustdesk", "teamviewerd"],
+    "desktop_session": ["labwc", "wayfire", "Xorg", "Xwayland", "lxsession", "lxpanel", "lxpanel-pi", "wf-panel-pi", "pcmanfm", "kanshi", "swaybg", "lightdm", "squeekboard"],
+    "system": ["systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-timesyncd", "dbus-daemon", "dbus-broker", "NetworkManager", "wpa_supplicant", "polkitd", "rsyslogd", "cron", "avahi-daemon", "udisksd", "bluetoothd", "pipewire", "wireplumber", "pipewire-pulse", "agetty", "login", "bash", "sh", "zsh", "tmux", "screen", "sudo", "rngd", "dhcpcd"],
+    "optional_services": [
+      {"service": "bluetooth", "needed_with": "bluetooth_device"},
+      {"service": "cups", "needed_with": null},
+      {"service": "cups-browsed", "needed_with": null},
+      {"service": "ModemManager", "needed_with": null}
+    ]
+  },
+
+  "defaults": {
+    "metrics": ["cpu", "freq", "temp", "throttle", "memory", "swap", "voltage"],
+    "interval_s": 1.0,
+    "warmup_s": 30,
+    "measure_s": 180,
+    "repetitions": 3,
+    "temp_limit_c": 50,
+    "baseline_s": 60,
+    "profiler_core": 0,
+    "flush_every_s": 30,
+    "stop_grace_s": 15
+  }
+}

@@ -127,7 +127,7 @@ def main():
         print(f"  '{name}' finished (exit code {proc.returncode})")
 
     print(f"=== Run complete. CSVs in: {out_dir} ===")
-    print(f"    Run merge_runs.py --run-dir {out_dir} separately once you've decided which CSVs to merge.")
+    print(f"    Run ../common/merge_runs.py --run {out_dir} separately once you've decided which CSVs to merge.")
 
 
 if __name__ == "__main__":

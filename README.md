@@ -1,76 +1,78 @@
 # performance-analysis
 
-Platform performance profiling toolkit for Raspberry Pi 5. This file is just the how-to — see **Further reading** below for the reasoning behind it.
+Platform performance profiling toolkit for edge devices. Currently Raspberry Pi 5. This file is just the how-to; see **Further reading** below for the reasoning behind it.
 
-## Setup
+## Layout
+
+| Folder | What it holds |
+|---|---|
+| `common/` | Shared by every device: timestamp format, session folders, merging, summary, plotting |
+| `raspberry_pi_5/` | Pi 5 checks (`profile_pi5.json`), `setup.py`, `measure.py`, monitors, `GUIDE.md` |
+
+Other devices (Jetson, ESP32, ...) will get their own folder next to `raspberry_pi_5/` and reuse `common/`.
+
+## Setup (Pi 5)
 
 ```bash
-pip install psutil matplotlib
+git clone --filter=blob:none --sparse https://github.com/sameer302/Performance-Profiling-for-Edge-Devices perf
+cd perf
+git sparse-checkout set common raspberry_pi_5
+sudo apt install python3-psutil python3-matplotlib     # requirements.txt; Pi OS blocks system-wide pip
 ```
 
-For the power rig only:
+For the external power rig only:
 ```bash
 cd raspberry_pi_5/current_measurement
 python3 -m venv ble_env
 ./ble_env/bin/pip install bleak
 ```
 
+## Quick start (Pi 5)
+
+Full walkthrough, including what your inference script must do: **`raspberry_pi_5/GUIDE.md`**.
+
+```bash
+python3 raspberry_pi_5/setup.py                         # Stage 1: questions, checks, idle baseline -> creates a session folder
+python3 raspberry_pi_5/measure.py --session raspberry_pi_5/results/<session>   # Stage 2: N measured runs of your workload
+python3 common/summarize_session.py --session raspberry_pi_5/results/<session> # every run + mean ± SD
+python3 common/merge_runs.py --run raspberry_pi_5/results/<session>/run_01     # one run, platform + your CSV
+python3 common/plot_csv.py --csv raspberry_pi_5/results/<session>/run_01/merged.csv \
+    --x elapsed_s --y inference_fps cpu1_percent soc_temp_C --shade-phases
+```
+
+Your workload's own CSV only needs a `timestamp` column written with `datetime.now().isoformat()`; that is how it is merged with the platform CSVs.
+
 ## What's in `raspberry_pi_5/`
 
 | Script | Purpose |
 |---|---|
-| `platform_monitor.py` | CPU, memory, thermal, I/O metrics |
+| `setup.py` | Stage 1: pre-run checks (ask, check, suggest), session folder, idle baseline |
+| `measure.py` | Stage 2: runs your workload N times with warm-up, temperature limit and platform logging |
+| `profile_pi5.json` | The list of Pi 5 checks and when each one applies |
+| `platform_monitor.py` | CPU, memory, thermal, I/O metrics (used by `measure.py`; also runs standalone) |
+| `examples/` | Dummy workload and launcher script, for testing and as a template |
 | `current_measurement/power_monitor.py` | External ESP32+INA260 power/current/voltage over BLE |
-| `accelerator_monitoring/hailo_npu_monitor.py` | Hailo NPU accelerator metrics |
-| `run_experiment.py` | Runs the above together for one experiment |
-| `merge_runs.py` | Merges the resulting CSVs by timestamp |
-| `plot_csv.py` | Plots chosen columns from any CSV |
+| `accelerator_monitoring/hailo_npu_monitor.py` | Hailo NPU accelerator metrics (to be updated) |
+| `run_experiment.py` | Older orchestrator (baseline/workload/post in one recording), kept for existing runs |
 
-Each monitoring script can also be run standalone — see `--help` on any of them.
+## What's in `common/`
 
-## Quick start
-
-**1. Pick which scripts to run**, in a config file (`raspberry_pi_5/experiment_config.json` is the default/template):
-```json
-{
-  "scripts": {
-    "platform": {"cmd": "python3 platform_monitor.py --cpu --freq --temp --throttle --memory --swap --voltage --disk --network"},
-    "power": {"cmd": "current_measurement/ble_env/bin/python3 current_measurement/power_monitor.py"}
-  }
-}
-```
-
-**2. Run the experiment** (from `raspberry_pi_5/`):
-```bash
-python3 run_experiment.py \
-  --config experiment_config.json \
-  --out-dir runs/<name> \
-  --baseline-duration 60 --workload-duration 600 --post-duration 60 \
-  --workload-cmd "python3 my_inference.py --out {out_dir}/workload.csv --duration 600"
-```
-- `{out_dir}` in `--workload-cmd` is replaced with the run folder's path, so your workload's own CSV lands alongside the others.
-- Omit `--workload-cmd` to run the workload yourself manually — the orchestrator will tell you when to start/stop it.
-- Respond to the pre-flight prompt if it flags anything (CPU governor, temperature, etc.).
-
-**3. Merge the CSVs**, once you've checked what's in the run folder:
-```bash
-python3 merge_runs.py --run-dir runs/<name>
-```
-Produces `runs/<name>/merged.csv`, with a `phase` column (`baseline`/`workload`/`post`).
-
-**4. Plot whatever you want to look at:**
-```bash
-python3 plot_csv.py --csv runs/<name>/merged.csv --x elapsed_s --y soc_temp_C cpu0_percent
-```
+| Script | Purpose |
+|---|---|
+| `merge_runs.py` | Merges one run's CSVs on the platform timeline by ISO timestamp; adds a `phase` column |
+| `summarize_session.py` | Summary table for a session: idle baseline, each run, mean ± SD over complete runs |
+| `plot_csv.py` | One panel per chosen column, optional phase shading |
+| `timefmt.py`, `csvtools.py`, `session.py`, `ui.py` | Shared helpers |
 
 ## Notes
 
-- All profiling scripts use the same ISO timestamp format — required for merging to work.
-- To pin anything to specific CPU cores, prefix the command with `taskset -c <cores>` in the config or `--workload-cmd`.
+- Every CSV uses the same ISO timestamp format, which is what makes merging work.
+- The profiler pins only itself to one core; pinning your workload is up to you (see `GUIDE.md`).
 - The power rig (`power_monitor.py`) requires the ESP32+INA260 device powered on and within BLE range.
 
 ## Further reading
 
-This README only covers *how* to run things. For *why* — measurement methodology, experiment protocol, what each parameter means and how it's measured, and the reasoning behind design decisions in these scripts — see:
-- **`Edge_Device_Experiment_Guidelines.md`** — general experiment protocol (clean environment, warm-up, CPU governor, timestamp correlation, running multiple scripts together, etc.)
-- **`raspberry_pi_5/parameters.md`** — every platform/accelerator/power parameter: what it is, why it's measured, how, and its known thresholds
+- **`raspberry_pi_5/GUIDE.md`**: the step-by-step workflow on the Pi 5
+- **`Edge_Device_Experiment_Guidelines.md`**: general experiment protocol (clean environment, warm-up, CPU governor, timestamp correlation, etc.)
+- **`raspberry_pi_5/parameters.md`**: every platform/accelerator/power parameter: what it is, why it's measured, how, and its known thresholds
+- **`raspberry_pi_5/operating-system.md`**: OS choice for the Pi 5

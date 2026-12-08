@@ -31,7 +31,7 @@ Also: run multiple repetitions and report mean + standard deviation, not a singl
 
 **Three-phase structure (a disciplined loop):**
 1. **Setup once** — fix the config, cooling, versions, governor.
-2. **For each run** — start clean, run the workload, record, then let the device cool back to a known temperature before the next run. Concretely: target a fixed starting range (e.g. **45–50°C**) with active cooling in place, verified before each run begins — not just "let it cool for a while." Pi 5 begins throttling at 80°C (soft) and 85°C (hard) per Raspberry Pi Ltd.'s own documentation ("Heating and cooling Raspberry Pi 5," raspberrypi.com); starting well below that band gives consistent headroom before any run can drift into throttling territory. The Georgia Southern IEEE 2025 benchmarking paper (IEEE Xplore doc 10971592) reports Pi 5 reaching up to 80°C without active cooling and thermal throttling reducing sustained performance by 10–20% — active cooling plus a fixed starting range is what prevents that from becoming a confound.
+2. **For each run** — start clean, run the workload, record, then let the device cool back to a known temperature before the next run. Concretely: start every run at or below a fixed upper limit (default **50°C**) with active cooling in place, verified before each run begins — not just "let it cool for a while." An upper limit rather than a range, because an idle Pi 5 with active cooling can sit below 45°C and would never reach a lower bound (seen in this project's own idle runs, about 43°C). Pi 5 begins throttling at 80°C (soft) and 85°C (hard) per Raspberry Pi Ltd.'s own documentation ("Heating and cooling Raspberry Pi 5," raspberrypi.com); starting well below that band gives consistent headroom before any run can drift into throttling territory. The Georgia Southern IEEE 2025 benchmarking paper (IEEE Xplore doc 10971592) reports Pi 5 reaching up to 80°C without active cooling and thermal throttling reducing sustained performance by 10–20% — active cooling plus a fixed starting range is what prevents that from becoming a confound.
 3. **Restore** — put the machine back to its starting state so run 5 begins the same way run 1 did.
 
 This ensures measurement isolation and avoids confounds like background OS activity and thermal carry-over between runs.
@@ -68,6 +68,8 @@ Use a two-phase design:
 Run the pipeline both instrumented and uninstrumented and report the delta (difference in end-to-end latency caused by profiling itself).
 
 Where possible: use a monotonic clock, write timestamps to a pre-allocated in-memory buffer, and flush to disk only after the run ends. Logging to disk inside the loop is usually what makes instrumentation expensive.
+
+The profiling scripts themselves (`platform_monitor.py`, `measure.py`) make one exception for safety: they append their buffered samples to `<name>.partial.csv` every 30 s and rename it when the run ends. One small write every 30 s does not touch the per-sample loop, and a power cut mid-run still leaves the data up to the last write on disk.
 
 **d) Correlating timestamps across multiple profiling scripts.**
 This project runs several separate scripts (common platform script, accelerator script, external power rig) that need to be correlated post-hoc. Two distinct cases, with different solutions:
@@ -211,16 +213,16 @@ Both `--workload-cmd` and each config entry's `"cmd"` are plain command strings 
 ```
 `taskset <mask> <command>` sets CPU affinity and then `exec`s the target command into the same process, so the PID stays correct — `platform_monitor.py --process-mem --pid <that-pid>` still tracks the right process if you're also doing per-process monitoring. Multithreading inside the workload itself (Python `threading`/`multiprocessing`, a framework's own internal parallelism) is entirely the workload script's own business — the orchestrator has no involvement either way.
 
-### f) Merging the CSVs — `raspberry_pi_5/merge_runs.py`
+### f) Merging the CSVs — `common/merge_runs.py`
 
 A separate script, deliberately **not** called automatically by `run_experiment.py` — merging is a distinct decision made after looking at what's actually in the run folder, not an automatic last step. Joins by nearest timestamp (§4d, §7a) — not exact match, since each source samples independently — and derives a `phase` column (`baseline`/`workload`/`post`) from the marker files for whichever CSVs are continuous across the whole run; a workload CSV that only exists during the workload phase doesn't need this column, every one of its rows is workload by construction.
 
 ```
-python3 merge_runs.py --run-dir runs/<name>
+python3 ../common/merge_runs.py --run-dir runs/<name>
 ```
 auto-discovers every `*.csv` directly inside `--run-dir` and merges them, using `platform` as the default reference timeline (`--base` to override). Or select specific CSVs explicitly, from anywhere (not just inside `--run-dir` — e.g. a workload CSV saved elsewhere entirely):
 ```
-python3 merge_runs.py --run-dir runs/<name> --csvs runs/<name>/platform.csv runs/<name>/power.csv /some/other/path/workload.csv
+python3 ../common/merge_runs.py --run-dir runs/<name> --csvs runs/<name>/platform.csv runs/<name>/power.csv /some/other/path/workload.csv
 ```
 Unmatched rows (nothing within `--tolerance`, default 1.0s) are left blank rather than force-matched — an honest gap, not fabricated data; each merged row also carries a `<source>_time_diff_s` column showing exactly how close its match was, so join quality is visible rather than assumed.
 
@@ -250,7 +252,7 @@ timestamp,inference_latency_ms
 ```
 Then merge:
 ```
-python3 merge_runs.py --run-dir runs/demo_run
+python3 ../common/merge_runs.py --run-dir runs/demo_run
 ```
 `merged.csv` — platform metrics on every row, `workload_*` columns only populated during the workload phase:
 ```
@@ -266,6 +268,17 @@ timestamp             phase      cpu0_percent  soc_temp_C  workload_inference_la
 21:47:57               post       0.0           40.80       (empty)                         (empty)
 ```
 Note the row at 21:47:47: still labeled `baseline` (its own timestamp landed a fraction of a second before the marker), even though a workload sample had already arrived nearby — an honest edge case at 1Hz sampling near a phase boundary, not a bug; `workload_time_diff_s` shows exactly how close that match was.
+
+---
+
+## 8. Two-stage workflow: `setup.py` and `measure.py`
+
+From 2026-12-08 the Pi 5 workflow is split into two stages, described step by step in `raspberry_pi_5/GUIDE.md`:
+
+- **Stage 1, `setup.py`**: asks what the experiment uses, checks the system settings above (governor §4l, swap, throttling, background processes §2, PCIe only when an accelerator is on PCIe), suggests a command for anything that is off and records every answer and override. It never changes a setting itself. It ends with an idle baseline, recorded as its own run, and creates the session folder.
+- **Stage 2, `measure.py`**: starts the user's workload N times. Before each run it waits for the start-temperature limit (§2b); each run has a marked warm-up (§4b) followed by the measurement window. The profiler pins only itself to one core; pinning the workload is the user's decision, made in their own launcher script (§4j). Runs that end before their time (Ctrl+C, workload exit, power loss) are kept and marked stopped early.
+
+The workload's own CSV is never written by this tool: it only needs ISO timestamps (§4d) and is merged later with `common/merge_runs.py` or summarized with `common/summarize_session.py`. `run_experiment.py` (§7) remains for the older single-recording layout.
 
 ---
 
@@ -288,3 +301,4 @@ Note the row at 21:47:47: still labeled `baseline` (its own timestamp landed a f
 | 2026-09-12 | Added §7c: `raspberry_pi_5/run_experiment.py` orchestrator, built after a manual §7b run produced a mistyped marker file — automates starting all monitoring scripts, timing the baseline/workload/post-workload phases, and writing both markers itself. |
 | 2026-09-12 | Added §4d bullet: use the same timestamp string format across every profiling script's CSV, not just the same clock — `power_monitor.py` and `platform_monitor.py` originally didn't, only caught while writing the CSV-merge step. |
 | 2026-09-29 | Added §7d–g: getting a workload's own CSV into the run folder via a `{out_dir}` placeholder in `--workload-cmd`, `taskset`-based core-pinning (already supported, no orchestrator feature needed), `merge_runs.py` usage (auto-discovery and explicit `--csvs` from anywhere), and a full worked example with real sample output. `merge_runs.py` deliberately stays separate from `run_experiment.py` — merging is a decision made after inspecting the run folder, not an automatic last step. |
+| 2026-12-08 | §2b: start-temperature rule changed from a 45–50°C range to an upper limit (default 50°C). §4c: noted the 30-s `.partial.csv` writes in the profiling scripts. Added §8: two-stage workflow (`setup.py`, `measure.py`); `merge_runs.py` and `plot_csv.py` moved to `common/`. |

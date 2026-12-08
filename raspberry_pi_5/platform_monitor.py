@@ -6,20 +6,28 @@ one's full rationale/method. Excludes GPU/VPU clock (Parameter 10, no ML-framewo
 support on this GPU), the Hailo NPU accelerator script, and the external power rig -
 those stay separate, see Edge_Device_Experiment_Guidelines.md SS4i and SS4d.
 
-Per SS4c (profiler overhead): samples are buffered in memory and flushed to the CSV
-only when the run ends, not written to disk inside the sampling loop.
+Per SS4c (profiler overhead): samples are kept in memory and written to disk in
+small batches (every --flush-every seconds, default 30) into '<out>.partial.csv',
+renamed to '<out>' when the run ends. Nothing is written inside the per-sample loop,
+and a power cut mid-run still leaves the samples up to the last batch on disk.
+
+The sampling itself lives in PlatformSampler, which measure.py also uses.
 """
 
 import argparse
-import csv
 import json
 import os
 import platform
 import subprocess
+import sys
 import time
 from datetime import datetime
 
 import psutil
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from common.csvtools import PeriodicCsvWriter  # noqa: E402
+from common.timefmt import anchor, now_iso  # noqa: E402
 
 
 def read_os_info():
@@ -40,7 +48,7 @@ def read_os_info():
 CPU0_FREQ_PATH = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"
 THERMAL_ZONE_PATH = "/sys/class/thermal/thermal_zone0/temp"
 GOVERNOR_PATH_TEMPLATE = "/sys/devices/system/cpu/cpu{}/cpufreq/scaling_governor"
-TEMP_TARGET_RANGE_C = (45, 50)  # SS2b
+TEMP_START_LIMIT_C = 50  # SS2b: start each run at or below this
 
 
 def read_cpu_freq_mhz():
@@ -187,8 +195,8 @@ def check_preflight_violations(snapshot):
     if governors and any(g != "performance" for g in governors):
         violations.append(f"CPU governor is not 'performance' on all cores (found: {snapshot['governors']}) - see SS4l")
     temp = snapshot["soc_temp_C"]
-    if temp is not None and not (TEMP_TARGET_RANGE_C[0] <= temp <= TEMP_TARGET_RANGE_C[1]):
-        violations.append(f"SoC temperature {temp}C is outside the {TEMP_TARGET_RANGE_C[0]}-{TEMP_TARGET_RANGE_C[1]}C target range - see SS2b")
+    if temp is not None and temp > TEMP_START_LIMIT_C:
+        violations.append(f"SoC temperature {temp}C is above the {TEMP_START_LIMIT_C}C start limit - wait for it to cool, see SS2b")
     throttled = snapshot["throttled_flags_hex"]
     if throttled not in (None, "0x0"):
         violations.append(f"Throttling flags are nonzero: {throttled} - device already under thermal/voltage stress")
@@ -236,6 +244,164 @@ def run_preflight(args):
         # anything else (including 'r') loops back and re-captures/re-checks
 
 
+
+
+def wait_for_start_temperature(limit_c, poll_s=5.0, label="Start temperature"):
+    """Blocks until the SoC is at or below limit_c (guideline SS2b, upper limit only).
+    Returns (temperature_C or None, seconds_waited). KeyboardInterrupt is passed on
+    to the caller, which decides whether to stop."""
+    temp = read_soc_temp_c()
+    if temp is None:
+        print(f"  {label}: SoC temperature not readable on this system - not waiting.")
+        return None, 0.0
+    if temp <= limit_c:
+        print(f"  {label}: {temp:.1f} °C <= {limit_c} °C ✓")
+        return temp, 0.0
+    print(f"  {label}: {temp:.1f} °C is above the {limit_c} °C limit. Waiting for it to cool (Ctrl+C to stop)...")
+    started = time.monotonic()
+    readings = [f"{temp:.1f}"]
+    while temp is not None and temp > limit_c:
+        time.sleep(poll_s)
+        temp = read_soc_temp_c()
+        readings.append(f"{temp:.1f}")
+        print(f"\r    {' -> '.join(readings[-6:])} °C", end="", flush=True)
+    waited = time.monotonic() - started
+    print(f"  ✓ ({waited:.0f} s)")
+    return temp, waited
+
+
+class PlatformSampler:
+    """One sample of the platform parameters per call to sample().
+
+    metrics: subset of METRICS. pids: workload PIDs whose process trees are
+    tracked for process_mem/threads. track_self adds the profiler's own CPU%
+    (profiler_cpu_percent) so its share of its core can be reported.
+
+    psutil's cpu_percent() is delta-based: each Process object needs its own
+    earlier call before it returns a real value. Process objects are therefore
+    cached by PID across samples (creating new ones every sample would always
+    read 0.0)."""
+
+    METRICS = ("cpu", "freq", "temp", "throttle", "memory", "swap", "voltage",
+               "disk", "network", "process_mem", "threads")
+
+    def __init__(self, metrics, pids=None, track_self=False):
+        unknown = set(metrics) - set(self.METRICS)
+        if unknown:
+            raise ValueError(f"Unknown metrics: {sorted(unknown)}")
+        self.m = set(metrics)
+        self.pids = list(pids or [])
+        self.track_self = track_self
+        self._procs = {}
+        self._self_proc = psutil.Process(os.getpid()) if track_self else None
+        self._prev_disk = None
+        self._prev_net = None
+        self.ncpu = psutil.cpu_count()
+
+    def fields(self):
+        f = ["timestamp", "elapsed_s"]
+        if "cpu" in self.m:
+            f += [f"cpu{i}_percent" for i in range(self.ncpu)]
+        for name, col in (("freq", "cpu_freq_MHz"), ("temp", "soc_temp_C"), ("throttle", "throttled_flags_hex"),
+                          ("memory", "memory_percent"), ("swap", "swap_percent"), ("voltage", "core_voltage_V")):
+            if name in self.m:
+                f.append(col)
+        if "disk" in self.m:
+            f += ["disk_read_bytes", "disk_write_bytes"]
+        if "network" in self.m:
+            f += ["net_bytes_sent", "net_bytes_recv"]
+        if "process_mem" in self.m:
+            f += ["process_cpu_percent", "process_memory_rss_MB"]
+        if "threads" in self.m:
+            f += ["process_num_threads", "process_running_threads"]
+        if self.track_self:
+            f.append("profiler_cpu_percent")
+        return f
+
+    def _tree(self):
+        """Cached psutil.Process objects for every tracked PID and its children."""
+        alive = []
+        for pid in self.pids:
+            try:
+                root = self._procs.get(pid) or psutil.Process(pid)
+                self._procs[pid] = root
+                members = [root] + root.children(recursive=True)
+            except psutil.NoSuchProcess:
+                continue
+            for p in members:
+                cached = self._procs.setdefault(p.pid, p)
+                if cached not in alive:
+                    alive.append(cached)
+        return alive
+
+    def prime(self):
+        """Baseline call for every delta-based metric; the next sample() then
+        covers a real interval."""
+        if "cpu" in self.m:
+            psutil.cpu_percent(percpu=True)
+        if "disk" in self.m:
+            self._prev_disk = psutil.disk_io_counters()
+        if "network" in self.m:
+            self._prev_net = psutil.net_io_counters()
+        if "process_mem" in self.m:
+            for p in self._tree():
+                try:
+                    p.cpu_percent()
+                except psutil.NoSuchProcess:
+                    pass
+        if self._self_proc:
+            self._self_proc.cpu_percent()
+
+    def sample(self, mono_start):
+        row = {"timestamp": now_iso(), "elapsed_s": round(time.monotonic() - mono_start, 3)}
+        if "cpu" in self.m:
+            for i, v in enumerate(psutil.cpu_percent(percpu=True)):
+                row[f"cpu{i}_percent"] = v
+        if "freq" in self.m:
+            row["cpu_freq_MHz"] = read_cpu_freq_mhz()
+        if "temp" in self.m:
+            row["soc_temp_C"] = read_soc_temp_c()
+        if "throttle" in self.m:
+            row["throttled_flags_hex"] = read_throttled()
+        if "memory" in self.m:
+            row["memory_percent"] = psutil.virtual_memory().percent
+        if "swap" in self.m:
+            row["swap_percent"] = psutil.swap_memory().percent
+        if "voltage" in self.m:
+            row["core_voltage_V"] = read_core_voltage()
+        if "disk" in self.m:
+            cur = psutil.disk_io_counters()
+            row["disk_read_bytes"] = cur.read_bytes - self._prev_disk.read_bytes
+            row["disk_write_bytes"] = cur.write_bytes - self._prev_disk.write_bytes
+            self._prev_disk = cur
+        if "network" in self.m:
+            cur = psutil.net_io_counters()
+            row["net_bytes_sent"] = cur.bytes_sent - self._prev_net.bytes_sent
+            row["net_bytes_recv"] = cur.bytes_recv - self._prev_net.bytes_recv
+            self._prev_net = cur
+        if "process_mem" in self.m or "threads" in self.m:
+            cpu_total, rss_total, threads, running = 0.0, 0, 0, 0
+            for p in self._tree():
+                try:
+                    if "process_mem" in self.m:
+                        cpu_total += p.cpu_percent()
+                        rss_total += p.memory_info().rss
+                    if "threads" in self.m:
+                        threads += p.num_threads()
+                        running += running_thread_count(p.pid)
+                except psutil.NoSuchProcess:
+                    continue
+            if "process_mem" in self.m:
+                row["process_cpu_percent"] = round(cpu_total, 2)
+                row["process_memory_rss_MB"] = round(rss_total / 1e6, 1)
+            if "threads" in self.m:
+                row["process_num_threads"] = threads
+                row["process_running_threads"] = running
+        if self._self_proc:
+            row["profiler_cpu_percent"] = self._self_proc.cpu_percent()
+        return row
+
+
 def main():
     parser = argparse.ArgumentParser(description="Common Pi 5 platform profiling script")
     parser.add_argument("--cpu", action="store_true", help="Log per-core CPU utilization")
@@ -255,6 +421,10 @@ def main():
     parser.add_argument("--interval", type=float, default=1.0, help="Sampling interval in seconds (default: 1.0)")
     parser.add_argument("--duration", type=int, default=0, help="Duration in seconds (0 = infinite)")
     parser.add_argument("--out", type=str, default="platform_metrics.csv", help="Path to output CSV file")
+    parser.add_argument("--flush-every", type=float, default=30.0,
+                         help="Seconds between writes of buffered samples to <out>.partial.csv (default: 30)")
+    parser.add_argument("--no-preflight", action="store_true",
+                         help="Skip the interactive pre-flight check (setup.py already did it)")
     args = parser.parse_args()
 
     if args.process_mem and not args.pid:
@@ -263,62 +433,19 @@ def main():
         parser.error("--threads requires --pid")
 
     csv_path = os.path.abspath(args.out)
-    os.makedirs(os.path.dirname(csv_path), exist_ok=True) if os.path.dirname(csv_path) else None
 
-    fields = ["timestamp", "elapsed_s"]
-    if args.cpu:
-        fields += [f"cpu{i}_percent" for i in range(psutil.cpu_count())]
-    if args.freq:
-        fields.append("cpu_freq_MHz")
-    if args.temp:
-        fields.append("soc_temp_C")
-    if args.throttle:
-        fields.append("throttled_flags_hex")
-    if args.memory:
-        fields.append("memory_percent")
-    if args.swap:
-        fields.append("swap_percent")
-    if args.voltage:
-        fields.append("core_voltage_V")
-    if args.disk:
-        fields += ["disk_read_bytes", "disk_write_bytes"]
-    if args.network:
-        fields += ["net_bytes_sent", "net_bytes_recv"]
-    if args.process_mem:
-        fields += ["process_cpu_percent", "process_memory_rss_MB"]
-    if args.threads:
-        fields += ["process_num_threads", "process_running_threads"]
+    metrics = [m for m in PlatformSampler.METRICS if getattr(args, m)]
+    sampler = PlatformSampler(metrics, pids=args.pid)
 
-    preflight_snapshot = run_preflight(args)
-    preflight_path = csv_path[:-4] + "_preflight.json" if csv_path.endswith(".csv") else csv_path + "_preflight.json"
-    with open(preflight_path, "w") as f:
-        json.dump(preflight_snapshot, f, indent=2)
-    print(f"Pre-flight snapshot saved: {preflight_path}")
+    if not args.no_preflight:
+        preflight_snapshot = run_preflight(args)
+        preflight_path = csv_path[:-4] + "_preflight.json" if csv_path.endswith(".csv") else csv_path + "_preflight.json"
+        os.makedirs(os.path.dirname(preflight_path), exist_ok=True)
+        with open(preflight_path, "w") as f:
+            json.dump(preflight_snapshot, f, indent=2)
+        print(f"Pre-flight snapshot saved: {preflight_path}")
 
-    # Prime cpu_percent: its first call always returns a meaningless 0.0/garbage
-    # value since it has no prior baseline to compute a delta from. (The preflight's
-    # own blocking cpu_percent(interval=0.5) call above already updates psutil's
-    # internal state, but we still do an explicit prime here so the first real loop
-    # sample always measures a full --interval-length window, regardless of how long
-    # the preflight step took or how many times it looped.)
-    if args.cpu:
-        psutil.cpu_percent(percpu=True)
-
-    # Prime the disk I/O baseline the same way: first delta needs a "previous"
-    # reading to subtract from, taken fresh here (not reused from the preflight's
-    # own disk snapshot) so it reflects state right before the logging loop starts.
-    prev_disk = psutil.disk_io_counters() if args.disk else None
-    prev_net = psutil.net_io_counters() if args.network else None
-
-    # Prime per-process cpu_percent() the same way - each Process object needs its
-    # own baseline call before its numbers are meaningful, same reasoning as above.
-    if args.process_mem:
-        for pid in args.pid:
-            for p in get_process_group(pid):
-                try:
-                    p.cpu_percent()
-                except psutil.NoSuchProcess:
-                    pass
+    sampler.prime()
 
     if args.memory:
         total_ram_mb = round(psutil.virtual_memory().total / 1e6, 1)
@@ -327,81 +454,19 @@ def main():
         total_swap_mb = round(psutil.swap_memory().total / 1e6, 1)
         print(f"Total swap: {total_swap_mb} MB (fixed for this run - not repeated per sample, only swap_percent is logged)")
 
-    wall_clock_start = datetime.now().isoformat()
-    mono_start = time.monotonic()
+    wall_clock_start, mono_start, anchor_line = anchor()
     print(f"Anchor: wall_clock_start={wall_clock_start} mono_start={mono_start:.6f}")
-
-    rows = []  # buffered in memory per SS4c; flushed to disk only when the run ends
+    writer = PeriodicCsvWriter(csv_path, sampler.fields(), [anchor_line], args.flush_every)
 
     try:
         start = time.monotonic()
-        sample_index = 0
+        # Sleep one interval before the first sample so every delta-based metric
+        # (cpu_percent, disk/network I/O, per-process CPU) covers a full interval.
+        time.sleep(args.interval)
         while True:
             loop_start = time.monotonic()
-            row = {
-                "timestamp": datetime.now().isoformat(),
-                "elapsed_s": round(time.monotonic() - mono_start, 3),
-            }
-
-            if args.cpu:
-                for i, v in enumerate(psutil.cpu_percent(percpu=True)):
-                    row[f"cpu{i}_percent"] = v
-            if args.freq:
-                row["cpu_freq_MHz"] = read_cpu_freq_mhz()
-            if args.temp:
-                row["soc_temp_C"] = read_soc_temp_c()
-            if args.throttle:
-                row["throttled_flags_hex"] = read_throttled()
-            if args.memory:
-                row["memory_percent"] = psutil.virtual_memory().percent
-            if args.swap:
-                row["swap_percent"] = psutil.swap_memory().percent
-            if args.voltage:
-                row["core_voltage_V"] = read_core_voltage()
-            if args.disk:
-                cur_disk = psutil.disk_io_counters()
-                row["disk_read_bytes"] = cur_disk.read_bytes - prev_disk.read_bytes
-                row["disk_write_bytes"] = cur_disk.write_bytes - prev_disk.write_bytes
-                prev_disk = cur_disk
-            if args.network:
-                cur_net = psutil.net_io_counters()
-                row["net_bytes_sent"] = cur_net.bytes_sent - prev_net.bytes_sent
-                row["net_bytes_recv"] = cur_net.bytes_recv - prev_net.bytes_recv
-                prev_net = cur_net
-            if args.process_mem:
-                cpu_total, rss_total = 0.0, 0
-                for pid in args.pid:
-                    for p in get_process_group(pid):
-                        try:
-                            cpu_total += p.cpu_percent()
-                            rss_total += p.memory_info().rss
-                        except psutil.NoSuchProcess:
-                            continue
-                row["process_cpu_percent"] = round(cpu_total, 2)
-                row["process_memory_rss_MB"] = round(rss_total / 1e6, 1)
-            if args.threads:
-                total_threads, running_threads = 0, 0
-                for pid in args.pid:
-                    for p in get_process_group(pid):
-                        try:
-                            total_threads += p.num_threads()
-                            running_threads += running_thread_count(p.pid)
-                        except psutil.NoSuchProcess:
-                            continue
-                row["process_num_threads"] = total_threads
-                row["process_running_threads"] = running_threads
-
-            # all 11 common-script parameters are now implemented
-
-            # Skip the very first sample: any delta-based metric here (cpu_percent now,
-            # disk/network I/O and per-process cpu_percent later) measures its value
-            # over the time since its *last* call - for sample 0 that's the priming
-            # call a few microseconds earlier, not a real interval, so it reads ~0
-            # regardless of actual load. From sample 1 onward the gap is a real
-            # ~1 interval and the numbers are meaningful.
-            if sample_index > 0:
-                rows.append(row)
-            sample_index += 1
+            writer.add(sampler.sample(mono_start))
+            writer.maybe_flush()
 
             if args.duration and (time.monotonic() - start) >= args.duration:
                 break
@@ -411,12 +476,8 @@ def main():
     except KeyboardInterrupt:
         print("\nMeasurement stopped by user.")
     finally:
-        with open(csv_path, "w", newline="") as f:
-            f.write(f"# anchor: wall_clock_start={wall_clock_start} mono_start={mono_start:.6f}\n")
-            writer = csv.DictWriter(f, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-        print(f"CSV file saved: {csv_path} ({len(rows)} samples)")
+        path = writer.close()
+        print(f"CSV file saved: {path} ({writer.count} samples)")
 
 
 if __name__ == "__main__":
