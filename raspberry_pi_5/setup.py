@@ -8,7 +8,9 @@ command for anything that is off, and records every answer and override.
 It never changes a setting by itself: you run the suggested command (in
 another terminal, or here when offered) and choose Recheck or Proceed.
 
-Ends by recording an idle baseline and creating the session folder:
+Ends by creating the session folder, saving environment.json (OS, kernel,
+firmware, Python and package versions; see environment.py) and recording an
+idle baseline. The session folder is:
     raspberry_pi_5/results/<date>_<time>_<label>_<components>_<N>x<M>s/
 Stage 2 is then:  python3 raspberry_pi_5/measure.py --session <that folder>
 
@@ -37,6 +39,7 @@ from common.csvtools import PeriodicCsvWriter  # noqa: E402
 from common.session import write_json  # noqa: E402
 from common.timefmt import anchor, now_iso  # noqa: E402
 from common.ui import ask, ask_letter, ask_multi, ask_yes_no, heading, print, progress  # noqa: E402,A004
+import environment  # noqa: E402
 import platform_monitor as pm  # noqa: E402
 
 PROFILE_PATH = os.path.join(HERE, "profile_pi5.json")
@@ -349,10 +352,11 @@ def step_measurement(profile):
 
 
 def step_requirements():
-    heading(f"[8/{TOTAL_STEPS}] Your workload's own CSV (see GUIDE.md)")
+    heading(f"[8/{TOTAL_STEPS}] Your workload's own CSV (checklist and code template: GUIDE.md, section A4)")
     print("  • Write a timestamp column with datetime.now().isoformat() on every row.")
     print("    This is the only link used to merge it with the platform CSVs.")
-    print("  • Save the CSV when the process receives Ctrl+C (SIGINT); measure.py stops it that way.")
+    print("  • Save the CSV when the process is stopped: measure.py sends SIGINT, like Ctrl+C.")
+    print("    This needs a try / except KeyboardInterrupt / finally around your main loop (template in GUIDE.md).")
     print("  • Never overwrite an earlier run's file: use a new name per run, or append to one file.")
     print("    measure.py sets PROFILER_RUN (1, 2, 3...) and PROFILER_SESSION for your script to use.")
     while not ask_yes_no("  Done?", False):
@@ -430,6 +434,14 @@ def main():
     os.makedirs(session_dir, exist_ok=False)
     record["session_name"] = name
     write_json(os.path.join(session_dir, "session.json"), record)
+
+    heading("Environment record")
+    print("  Reading OS, kernel, firmware, boot config, Python and package versions...")
+    w = record["workload"]
+    env = environment.collect(workload_python=w.get("interpreter"))
+    write_json(os.path.join(session_dir, "environment.json"), env)
+    print("  Saved: environment.json. Still write down by hand: cooling, ambient temperature, power supply,")
+    print("  model version, camera settings and any accelerator runtime (GUIDE.md, section A5).")
 
     record["baseline"] = record_baseline(session_dir, m, profile["defaults"]["baseline_s"])
     write_json(os.path.join(session_dir, "session.json"), record)
