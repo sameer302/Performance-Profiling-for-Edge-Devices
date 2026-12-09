@@ -29,7 +29,7 @@ python3 -m venv ble_env
 
 ## Quick start (Pi 5)
 
-Full walkthrough, including what your inference script must do: **`raspberry_pi_5/GUIDE.md`**.
+Full walkthrough: **`raspberry_pi_5/GUIDE.md`**. Part A has the checklists (OS, device, what your inference script must do); Part B is the step-by-step profiling.
 
 ```bash
 python3 raspberry_pi_5/setup.py                         # Stage 1: questions, checks, idle baseline -> creates a session folder
@@ -46,9 +46,10 @@ Your workload's own CSV only needs a `timestamp` column written with `datetime.n
 
 | Script | Purpose |
 |---|---|
-| `setup.py` | Stage 1: pre-run checks (ask, check, suggest), session folder, idle baseline |
+| `setup.py` | Stage 1: pre-run checks (ask, check, suggest), session folder, environment record, idle baseline |
 | `measure.py` | Stage 2: runs your workload N times with warm-up, temperature limit and platform logging |
 | `profile_pi5.json` | The list of Pi 5 checks and when each one applies |
+| `environment.py` | Records OS, kernel, firmware, boot config, Python and package versions to `environment.json` (run by `setup.py`, or on its own) |
 | `platform_monitor.py` | CPU, memory, thermal, I/O metrics (used by `measure.py`; also runs standalone) |
 | `examples/` | Dummy workload and launcher script, for testing and as a template |
 | `current_measurement/power_monitor.py` | External ESP32+INA260 power/current/voltage over BLE |
