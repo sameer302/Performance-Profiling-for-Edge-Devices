@@ -20,11 +20,9 @@ git sparse-checkout set common raspberry_pi_5
 sudo apt install python3-psutil python3-matplotlib     # requirements.txt; Pi OS blocks system-wide pip
 ```
 
-For the external power rig only:
+For the external power meter only:
 ```bash
-cd raspberry_pi_5/current_measurement
-python3 -m venv ble_env
-./ble_env/bin/pip install bleak
+sudo apt install python3-bleak
 ```
 
 ## Quick start (Pi 5)
@@ -52,7 +50,8 @@ Your workload's own CSV only needs a `timestamp` column written with `datetime.n
 | `environment.py` | Records OS, kernel, firmware, boot config, Python and package versions to `environment.json` (run by `setup.py`, or on its own) |
 | `platform_monitor.py` | CPU, memory, thermal, I/O metrics (used by `measure.py`; also runs standalone) |
 | `examples/` | Dummy workload and launcher script, for testing and as a template |
-| `current_measurement/power_monitor.py` | External ESP32+INA260 power/current/voltage over BLE |
+| `current_measurement/power_monitor.py` | External ESP32+INA260 power/current/voltage over BLE; started by `setup.py`/`measure.py` when the power meter is chosen, or run on its own |
+| `power_capture.py` | Starts/stops the power logger next to the baseline and each run |
 | `accelerator_monitoring/hailo_npu_monitor.py` | Hailo NPU accelerator metrics (to be updated) |
 | `run_experiment.py` | Older orchestrator (baseline/workload/post in one recording), kept for existing runs |
 
@@ -69,7 +68,7 @@ Your workload's own CSV only needs a `timestamp` column written with `datetime.n
 
 - Every CSV uses the same ISO timestamp format, which is what makes merging work.
 - The profiler pins only itself to one core; pinning your workload is up to you (see `GUIDE.md`).
-- The power rig (`power_monitor.py`) requires the ESP32+INA260 device powered on and within BLE range.
+- The power meter (`power_monitor.py`) needs the ESP32+INA260 powered on and within Bluetooth range; if it is not found, runs go on without power data and the logger keeps searching.
 
 ## Further reading
 

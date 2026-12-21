@@ -41,6 +41,7 @@ from common.timefmt import anchor, now_iso  # noqa: E402
 from common.ui import ask, ask_letter, ask_multi, ask_yes_no, heading, print, progress  # noqa: E402,A004
 import environment  # noqa: E402
 import platform_monitor as pm  # noqa: E402
+import power_capture  # noqa: E402
 
 PROFILE_PATH = os.path.join(HERE, "profile_pi5.json")
 RESULTS_DIR = os.path.join(HERE, "results")
@@ -136,7 +137,32 @@ def step_components(profile):
     if chosen.get("accelerator"):
         print("  → This script does not monitor the accelerator itself. Log its metrics with your own script,")
         print("    using datetime.now().isoformat() timestamps, and merge that CSV later with merge_runs.py.")
+    if chosen.get("power_meter"):
+        check_power_meter(chosen)
     return chosen
+
+
+def check_power_meter(chosen):
+    print("  → Power meter: logged automatically next to the idle baseline and every run (power.csv).")
+    while True:
+        print("    Looking for the ESP32 over Bluetooth...")
+        found = power_capture.scan()
+        if found:
+            print("    Found ✓")
+            chosen["power_meter_found_at_setup"] = True
+            return
+        if found is None:
+            print("    The check could not run. Is bleak installed?  sudo apt install python3-bleak")
+        else:
+            print("    Not found. Is the ESP32 powered on and within range?")
+        choice = ask_letter("    ", {"r": "Recheck", "w": "Continue without the power meter",
+                                     "p": "Proceed anyway (each run will try again)"})
+        if choice == "w":
+            chosen["power_meter"] = False
+            return
+        if choice == "p":
+            chosen["power_meter_found_at_setup"] = False
+            return
 
 
 def run_check(title, check, components, log):
@@ -254,7 +280,9 @@ def step_background(profile, components, record):
         quiet = len(groups.get("other", [])) - len(busy)
         services = []
         for s in cfg["optional_services"]:
-            if s["needed_with"] and components.get(s["needed_with"]):
+            needed = s["needed_with"] or []
+            needed = [needed] if isinstance(needed, str) else needed
+            if any(components.get(n) for n in needed):
                 continue
             if service_active(s["service"]):
                 services.append(s["service"])
@@ -366,7 +394,7 @@ def step_requirements():
 def short_components(components):
     parts = ["cpu"]
     for key, short in (("camera", "camera"), ("display", "hdmi"), ("network_output", "net"),
-                       ("bluetooth_device", "bt")):
+                       ("power_meter", "power"), ("bluetooth_device", "bt")):
         if components.get(key):
             parts.append(short)
     if components.get("accelerator"):
@@ -374,9 +402,17 @@ def short_components(components):
     return "_".join(parts)
 
 
-def record_baseline(session_dir, measurement, seconds):
+def record_baseline(session_dir, measurement, seconds, power_meter=False):
     heading("Idle baseline (separate run: nothing but the system should be running)")
     pm.wait_for_start_temperature(measurement["temp_limit_c"], label="Temperature")
+    folder = os.path.join(session_dir, "baseline")
+    os.makedirs(folder, exist_ok=True)
+    power_proc, power_status = None, None
+    if power_meter:
+        print("  Connecting to the power meter...", end=" ")
+        power_proc, power_status = power_capture.start(folder)
+        print({"connected": "connected ✓", "searching": "not found yet - still searching during the baseline",
+               "failed": "failed - see baseline/power.log"}[power_status])
     metrics = [m for m in measurement["metrics"] if m not in ("process_mem", "threads")]
     sampler = pm.PlatformSampler(metrics, track_self=True)
     wall, mono, anchor_line = anchor()
@@ -393,7 +429,14 @@ def record_baseline(session_dir, measurement, seconds):
         progress("Recording", k * interval, n * interval)
     path = writer.close()
     print(f"  Saved: {os.path.relpath(path, HERE)} ({writer.count} samples)")
-    return {"started": wall, "duration_s": seconds, "csv": os.path.relpath(path, session_dir)}
+    out = {"started": wall, "duration_s": seconds, "csv": os.path.relpath(path, session_dir)}
+    if power_meter:
+        code = power_capture.stop(power_proc)
+        out["power"] = power_capture.summary(folder, power_status, code)
+        if out["power"]["readings"]:
+            print(f"  Saved: {os.path.relpath(os.path.join(folder, 'power.csv'), HERE)} "
+                  f"({out['power']['readings']} power readings)")
+    return out
 
 
 def main():
@@ -443,7 +486,8 @@ def main():
     print("  Saved: environment.json. Still write down by hand: cooling, ambient temperature, power supply,")
     print("  model version, camera settings and any accelerator runtime (GUIDE.md, section A5).")
 
-    record["baseline"] = record_baseline(session_dir, m, profile["defaults"]["baseline_s"])
+    record["baseline"] = record_baseline(session_dir, m, profile["defaults"]["baseline_s"],
+                                         power_meter=bool(components.get("power_meter")))
     write_json(os.path.join(session_dir, "session.json"), record)
 
     overridden = [c["id"] for c in record["checks"] if c["status"] in ("overridden", "unconfirmed")]

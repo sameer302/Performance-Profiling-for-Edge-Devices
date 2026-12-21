@@ -43,6 +43,7 @@ git clone --filter=blob:none --sparse https://github.com/sameer302/Performance-P
 cd perf
 git sparse-checkout set common raspberry_pi_5
 sudo apt install python3-psutil python3-matplotlib
+sudo apt install python3-bleak        # only for the external power meter (A3)
 ```
 
 `git clone` creates the `perf` folder itself. Raspberry Pi OS blocks system-wide `pip install`, so the two libraries (`requirements.txt`) are installed with apt. If they are already installed, apt reports "already the newest version" and changes nothing.
@@ -135,7 +136,9 @@ cv2.setNumThreads(3)
 
 **Showing a window on the HDMI screen when started over SSH.** A process started from an SSH session does not know which screen to use. Set it in your `.sh` script, usually `export DISPLAY=:0` (on the Raspberry Pi OS desktop this works for OpenCV windows through Xwayland). Test the script by hand once before measuring.
 
-**External hardware (accelerators, power meters).** This tool does not monitor accelerators. Log their metrics with your own script, using the same `datetime.now().isoformat()` timestamps, and add that CSV when merging (B3). The old `accelerator_monitoring/hailo_npu_monitor.py` will be updated separately.
+**External power meter (ESP32 + INA260 over Bluetooth).** Choose it in `setup.py` step 1 and it is logged automatically: `current_measurement/power_monitor.py` runs as its own process next to the idle baseline and every run (`power.csv`, about one reading per second), and `merge_runs.py` and `summarize_session.py` include it without asking. It is a separate process on purpose: Bluetooth readings arrive on the ESP32's schedule, and a missing or dropped connection must not delay or stop the platform sampling. If the ESP32 is not found, the run goes on and the logger keeps searching. It can also run on its own: `python3 raspberry_pi_5/current_measurement/power_monitor.py --out power.csv` (Ctrl+C to stop), or `--scan-only` to check the device can be found.
+
+**External accelerators.** This tool does not monitor accelerators. Log their metrics with your own script, using the same `datetime.now().isoformat()` timestamps, and add that CSV when merging (B3). The old `accelerator_monitoring/hailo_npu_monitor.py` will be updated separately.
 
 **A `.sh` launcher, for reference** (`examples/run_dummy.sh` is a working one):
 
@@ -186,15 +189,15 @@ It asks, checks and suggests; it never changes a setting by itself. When somethi
 
 | Step | What happens |
 |---|---|
-| 1 | What the pipeline uses besides the CPU: camera, display, network output, external accelerator (and how it connects), Bluetooth device. Later checks depend on this. |
+| 1 | What the pipeline uses besides the CPU: camera, display, network output, external accelerator (and how it connects), external power meter, other Bluetooth device. Later checks depend on this. If the power meter is chosen, it checks the ESP32 can be found (Recheck / continue without it / proceed anyway). |
 | 2 | CPU governor must be `performance` |
 | 3 | Swap use about 0 %, throttle flags `0x0`; PCIe Gen 3 setting only if an accelerator is on PCIe |
-| 4 | Background processes, sampled for 3 s and sorted into: kept for remote access (SSH, Tailscale, VNC), kept desktop session, kept system services, and processes to close (above 2 % CPU). Your own apps can be closed from here. Unused optional services (e.g. Bluetooth when no Bluetooth device is used) are listed with a `systemctl stop` command. |
+| 4 | Background processes, sampled for 3 s and sorted into: kept for remote access (SSH, Tailscale, VNC), kept desktop session, kept system services, and processes to close (above 2 % CPU). Your own apps can be closed from here. Unused optional services (e.g. Bluetooth when neither the power meter nor another Bluetooth device is used) are listed with a `systemctl stop` command. |
 | 5 | Path of your `.py` or `.sh` workload, Python to use, extra arguments |
 | 6 | Core for the profiler |
 | 7 | Platform metrics, workload process metrics, sampling interval, warm-up, measurement length, repetitions, start-temperature limit (upper limit, default 50 °C) |
 | 8 | Confirmation that your script meets the A4 checklist |
-| - | Optional label; then the session folder is created, `environment.json` is saved (A5) and a 60 s **idle baseline** is recorded (after waiting for the temperature limit) |
+| - | Optional label; then the session folder is created, `environment.json` is saved (A5) and a 60 s **idle baseline** is recorded (after waiting for the temperature limit), with the power meter if chosen |
 
 Remote-access and system processes are not stopped: you need them to use the device. They are treated as a constant, and their cost is visible in the idle baseline.
 
@@ -209,9 +212,9 @@ python3 raspberry_pi_5/measure.py --session raspberry_pi_5/results/<session>
 For each of the N runs:
 
 1. Waits until the SoC is at or below the temperature limit (your workload is not running during this wait).
-2. Starts your workload from its own folder.
+2. If the session uses the power meter, starts the power logger and waits up to 20 s for it to connect (if it does not, the run goes on and the logger keeps searching). Then starts your workload from its own folder.
 3. Records the platform metrics every interval. The first `warm-up` seconds are marked `warmup` (kept in the CSV, excluded from statistics), then the `measurement` window starts.
-4. When the time is up, stops the workload with SIGINT, then SIGTERM after 15 s, then SIGKILL.
+4. When the time is up, stops the workload with SIGINT, then SIGTERM after 15 s, then SIGKILL; then stops the power logger. How many power readings were logged, and any disconnects, are recorded in `run_meta.json`.
 
 A run is kept and marked **stopped early** (shown in the summary, left out of mean ± SD) when:
 
@@ -229,13 +232,13 @@ Your workload's console output goes to `run_XX/workload.log`.
 ```
 python3 common/summarize_session.py --session raspberry_pi_5/results/<session>
 ```
-It asks for your CSVs (give all of them, in any order; rows are matched to runs by timestamp). For each run it uses the measurement window only and shows the mean, SD and 99th percentile of every numeric column of your CSV, plus CPU per core, workload CPU and RAM, profiler CPU, clock, RAM, SoC temperature and throttling, next to the idle baseline. The last column is mean ± SD over the complete runs. Saved as `session_summary.csv`.
+It asks for your CSVs (give all of them, in any order; rows are matched to runs by timestamp). For each run it uses the measurement window only and shows the mean, SD and 99th percentile of every numeric column of your CSV, plus CPU per core, workload CPU and RAM, profiler CPU, clock, RAM, SoC temperature and throttling, next to the idle baseline. With the power meter it adds mean, SD and max power, mean current, lowest supply voltage and the energy used in the measurement window (mean power × window length), for the baseline too. The last column is mean ± SD over the complete runs. Saved as `session_summary.csv`.
 
 ### One run on one timeline
 ```
 python3 common/merge_runs.py --run raspberry_pi_5/results/<session>/run_01
 ```
-It asks for the other CSVs to merge and a short name for each (e.g. `inference`). Your per-frame rows are averaged into the platform's 1-second rows (`inference_fps`, `inference_n` = frames in that second). A `phase` column (`warmup` / `measurement`) is added. Saved as `run_01/merged.csv`.
+It asks for the other CSVs to merge and a short name for each (e.g. `inference`). Your per-frame rows are averaged into the platform's 1-second rows (`inference_fps`, `inference_n` = frames in that second). The run's `power.csv` is always added when present (`power_current_mA`, `power_voltage_mV`, `power_power_mW`). A `phase` column (`warmup` / `measurement`) is added. Saved as `run_01/merged.csv`.
 
 ### Plot
 ```
@@ -251,11 +254,14 @@ results/<session>/
 ├── session.json            every setup answer, check result and override
 ├── environment.json        OS, kernel, firmware, Python and package versions (A5)
 ├── baseline/platform.csv   idle baseline
+├── baseline/power.csv      power meter during the baseline (if used)
 ├── run_01/
 │   ├── platform.csv        platform + workload process metrics (platform.partial.csv if interrupted)
 │   ├── markers.json        run_start, measurement_start, measurement_end
 │   ├── run_meta.json       status, reason, exit code, temperatures, cores of every process
 │   ├── workload.log        your workload's console output
+│   ├── power.csv           external power meter: timestamp, current_mA, voltage_mV, power_mW (if used)
+│   ├── power.log           the power logger's own output (connects, disconnects)
 │   └── merged.csv          after merge_runs.py
 ├── run_02/ ...
 └── session_summary.csv     after summarize_session.py

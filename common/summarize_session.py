@@ -12,6 +12,10 @@ in any order. Each row is assigned to a run by its ISO timestamp, so one CSV
 per run and one CSV appended across runs both work. For every numeric column
 the table shows mean, SD and 99th percentile per run.
 
+If the session used the external power meter, each run's power.csv (and the
+baseline's) is added automatically: mean, SD and max power, mean current,
+lowest supply voltage and energy over the measurement window.
+
 Usage:
     python3 common/summarize_session.py --session raspberry_pi_5/results/<session>
     python3 common/summarize_session.py --session <dir> --csvs /home/pi/app/logs/infer_*.csv
@@ -26,8 +30,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.csvtools import find_timestamp_field, load_csv, numeric_columns, to_float  # noqa: E402
-from common.session import (STATUS_COMPLETE, load_markers, platform_csv, read_json,  # noqa: E402
-                            run_dirs, run_status)
+from common.session import (STATUS_COMPLETE, load_markers, platform_csv, power_csv,  # noqa: E402
+                            read_json, run_dirs, run_status)
 from common.timefmt import parse_ts  # noqa: E402
 
 
@@ -74,6 +78,30 @@ def platform_stats(path, window=None):
         flags = {r.get("throttled_flags_hex") for r in rows} - {"", None, "0x0"}
         out["Throttling"] = ",".join(sorted(flags)) if flags else "none"
     out["Samples"] = len(rows)
+    return out
+
+
+def power_stats(path, window=None):
+    """External power meter (power.csv), optionally limited to (start, end). Energy is mean power
+    x window length, so short Bluetooth gaps do not bias it."""
+    rows, _, _ = load_csv(path)
+    times = []
+    for r in rows:
+        try:
+            times.append(parse_ts(r["timestamp"]))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            times.append(None)
+    if window:
+        start, end = window
+        rows = [r for r, t in zip(rows, times) if t is not None and start <= t <= end]
+    col = lambda name: [v for v in (to_float(r.get(name)) for r in rows) if v is not None]  # noqa: E731
+    power_w = [v / 1000 for v in col("power_mW")]
+    volts = [v / 1000 for v in col("voltage_mV")]
+    out = {"Power mean (W)": mean(power_w), "Power SD (W)": sd(power_w), "Power max (W)": max(power_w, default=None),
+           "Current mean (mA)": mean(col("current_mA")), "Supply voltage min (V)": min(volts, default=None)}
+    if window and power_w:
+        out["Energy in window (J)"] = mean(power_w) * (window[1] - window[0]).total_seconds()
+    out["Power readings"] = len(rows)
     return out
 
 
@@ -161,7 +189,11 @@ def main():
     columns = []   # (header, {label: value}, status)
     base = platform_csv(os.path.join(session_dir, "baseline"))
     if base:
-        columns.append(("idle", platform_stats(base), "baseline"))
+        stats = platform_stats(base)
+        base_power = power_csv(os.path.join(session_dir, "baseline"))
+        if base_power:
+            stats.update(power_stats(base_power))
+        columns.append(("idle", stats, "baseline"))
     for run in runs:
         name = os.path.basename(run)
         status, reason = run_status(run)
@@ -173,6 +205,8 @@ def main():
         end = markers.get("measurement_end") or parse_ts(load_csv(path)[0][-1]["timestamp"])
         window = (markers["measurement_start"], end)
         stats = platform_stats(path, window)
+        if power_csv(run):
+            stats.update(power_stats(power_csv(run), window))
         if user_rows:
             stats.update(user_stats(user_rows, numeric, window))
         columns.append((name + ("" if status == STATUS_COMPLETE else "*"), stats, status))
@@ -183,7 +217,7 @@ def main():
             if k not in labels:
                 labels.append(k)
     user_labels = [l for l in labels if any(l.startswith(c + " ") for c in numeric)]
-    counts = [l for l in ("Samples", "Your CSV rows") if l in labels]
+    counts = [l for l in ("Samples", "Power readings", "Your CSV rows") if l in labels]
     order = user_labels + [l for l in labels if l not in user_labels and l not in counts] + counts
 
     complete = [stats for h, stats, st in columns if st == STATUS_COMPLETE]

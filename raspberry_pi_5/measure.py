@@ -11,6 +11,8 @@ For each repetition it:
      then the measurement window,
   4. stops the workload with SIGINT (like Ctrl+C) when the time is up,
   5. writes run_XX/platform.csv, markers.json, run_meta.json, workload.log.
+If the session uses the external power meter (chosen in setup.py), the power
+logger runs next to each run as its own process: run_XX/power.csv, power.log.
 
 The profiler pins only itself to the core chosen in setup.py. How your
 workload uses the cores is up to your own script (see GUIDE.md).
@@ -41,6 +43,7 @@ from common.session import (STATUS_COMPLETE, STATUS_RUNNING, STATUS_STOPPED_EARL
 from common.timefmt import anchor, now_iso  # noqa: E402
 from common.ui import ask_yes_no, heading, print, progress  # noqa: E402,A004
 import platform_monitor as pm  # noqa: E402
+import power_capture  # noqa: E402
 
 # Ctrl+C while a workload is running only asks the loop to stop (so the run is
 # closed properly and its data kept). At any other time it raises
@@ -142,6 +145,14 @@ def run_once(i, n_runs, session, session_dir):
             "started": now_iso()}
     write_json(os.path.join(run_dir, "run_meta.json"), meta)
 
+    use_power = bool(session.get("components", {}).get("power_meter"))
+    power_proc, power_status = None, None
+    if use_power:
+        print("  Connecting to the power meter...", end=" ")
+        power_proc, power_status = power_capture.start(run_dir)
+        print({"connected": "connected ✓", "searching": "not found yet - still searching during the run",
+               "failed": f"failed - this run has no power data (see {rel}/power.log)"}[power_status])
+
     metrics = m["metrics"]
     log_path = os.path.join(run_dir, "workload.log")
     log = open(log_path, "w")
@@ -210,6 +221,13 @@ def run_once(i, n_runs, session, session_dir):
     if how != "already exited":
         print(f"exited (code {exit_code}, via {how})")
     path = writer.close()
+    if use_power:
+        meta["power"] = power_capture.summary(run_dir, power_status, power_capture.stop(power_proc))
+        if meta["power"]["readings"]:
+            print(f"  Power: {meta['power']['readings']} readings → {rel}/power.csv"
+                  + (f" ({meta['power']['disconnects']} disconnects)" if meta["power"]["disconnects"] else ""))
+        else:
+            print(f"  Power: no readings in this run ({meta['power']['status']}; see {rel}/power.log)")
 
     complete = reason == "completed"
     meta.update({"status": STATUS_COMPLETE if complete else STATUS_STOPPED_EARLY, "reason": reason,

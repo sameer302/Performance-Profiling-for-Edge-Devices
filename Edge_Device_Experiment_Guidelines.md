@@ -176,7 +176,7 @@ Doing (b) manually across multiple terminals is exactly how the marker-mistype e
 {
   "scripts": {
     "platform": {"cmd": "python3 platform_monitor.py --cpu --freq --temp --throttle --memory --swap --voltage --disk --network"},
-    "power": {"cmd": "current_measurement/ble_env/bin/python3 current_measurement/power_monitor.py"},
+    "power": {"cmd": "python3 current_measurement/power_monitor.py"},
     "npu": {"cmd": "python3 accelerator_monitoring/hailo_npu_monitor.py"}
   }
 }

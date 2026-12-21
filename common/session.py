@@ -5,8 +5,10 @@ Shared session helpers: the folder layout written by <device>/setup.py and
 <session>/
     session.json            answers and check results from setup.py
     baseline/platform.csv   idle baseline (setup.py)
+    baseline/power.csv      external power meter during the baseline (only if the session uses it)
     run_01/
         platform.csv        (platform.partial.csv if the run never finished, e.g. power loss)
+        power.csv, power.log  external power meter (only if the session uses it)
         markers.json        run_start, measurement_start, measurement_end (ISO timestamps)
         run_meta.json       status, reason, exit code, temperatures, core affinity
         workload.log        stdout/stderr of the workload
@@ -42,13 +44,22 @@ def run_dirs(session_dir):
     return sorted(d for d in glob.glob(os.path.join(session_dir, "run_*")) if os.path.isdir(d))
 
 
-def platform_csv(run_or_baseline_dir):
-    """platform.csv, or the .partial.csv left behind by an interrupted run."""
-    for name in ("platform.csv", "platform.partial.csv"):
-        p = os.path.join(run_or_baseline_dir, name)
+def _csv_or_partial(folder, stem):
+    for name in (f"{stem}.csv", f"{stem}.partial.csv"):
+        p = os.path.join(folder, name)
         if os.path.exists(p):
             return p
     return None
+
+
+def platform_csv(run_or_baseline_dir):
+    """platform.csv, or the .partial.csv left behind by an interrupted run."""
+    return _csv_or_partial(run_or_baseline_dir, "platform")
+
+
+def power_csv(run_or_baseline_dir):
+    """power.csv from the external power meter (or its .partial.csv), None if not recorded."""
+    return _csv_or_partial(run_or_baseline_dir, "power")
 
 
 def load_markers(run_dir):

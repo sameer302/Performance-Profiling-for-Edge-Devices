@@ -9,7 +9,8 @@
     {"id": "network_output", "label": "Network output (alerts, streaming)"},
     {"id": "accelerator", "label": "External accelerator (NPU, AIPU, TPU, ...)",
      "ask": "How is the accelerator connected?", "options": ["PCIe", "USB", "Other"]},
-    {"id": "bluetooth_device", "label": "Bluetooth device (e.g. external power meter)"}
+    {"id": "power_meter", "label": "External power meter (ESP32 + INA260 over Bluetooth): logged automatically"},
+    {"id": "bluetooth_device", "label": "Other Bluetooth device"}
   ],
 
   "checks": [
@@ -58,7 +59,7 @@
     "desktop_session": ["labwc", "wayfire", "Xorg", "Xwayland", "lxsession", "lxpanel", "lxpanel-pi", "wf-panel-pi", "pcmanfm", "kanshi", "swaybg", "lightdm", "squeekboard"],
     "system": ["systemd", "systemd-journald", "systemd-udevd", "systemd-logind", "systemd-timesyncd", "dbus-daemon", "dbus-broker", "NetworkManager", "wpa_supplicant", "polkitd", "rsyslogd", "cron", "avahi-daemon", "udisksd", "bluetoothd", "pipewire", "wireplumber", "pipewire-pulse", "agetty", "login", "bash", "sh", "zsh", "tmux", "screen", "sudo", "rngd", "dhcpcd"],
     "optional_services": [
-      {"service": "bluetooth", "needed_with": "bluetooth_device"},
+      {"service": "bluetooth", "needed_with": ["bluetooth_device", "power_meter"]},
       {"service": "cups", "needed_with": null},
       {"service": "cups-browsed", "needed_with": null},
       {"service": "ModemManager", "needed_with": null}

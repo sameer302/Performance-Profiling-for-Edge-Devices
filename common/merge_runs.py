@@ -14,6 +14,8 @@ How another CSV is joined onto each platform row (time t_i, previous row t_{i-1}
   - if none fall in that interval, the nearest row within --tolerance is used
     (for CSVs that are slower than the platform CSV).
 Columns are prefixed with the CSV's name: 'inference_fps', 'inference_n'.
+The run's power.csv (external power meter, if recorded) is always added, as
+'power_current_mA', 'power_voltage_mV', 'power_power_mW'; you are only asked for your own CSVs.
 
 A 'phase' column is added:
   - runs from measure.py (markers.json): warmup / measurement / after
@@ -34,7 +36,7 @@ from datetime import timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from common.csvtools import find_timestamp_field, load_csv, to_float  # noqa: E402
-from common.session import load_markers, phase_for, platform_csv  # noqa: E402
+from common.session import load_markers, phase_for, platform_csv, power_csv  # noqa: E402
 from common.timefmt import parse_ts  # noqa: E402
 
 
@@ -218,10 +220,14 @@ def main():
     elif os.path.exists(os.path.join(run_dir, "markers.json")):
         sources = ask_sources()
     else:
-        skip = {os.path.abspath(base), os.path.abspath(out_path)}
+        skip = {os.path.abspath(base), os.path.abspath(out_path), os.path.abspath(power_csv(run_dir) or "")}
         sources = [parse_source_arg(p) for p in sorted(glob.glob(os.path.join(run_dir, "*.csv")))
                    if os.path.abspath(p) not in skip]
     sources = [(n, p) for n, p in sources if os.path.abspath(p) != os.path.abspath(base)]
+    power = power_csv(run_dir)
+    if power and os.path.abspath(power) not in {os.path.abspath(p) for _, p in sources}:
+        sources.insert(0, ("power", power))       # external power meter: always merged when present
+        print(f"Power meter CSV found: {os.path.relpath(power)} (columns power_*)")
     merge_run(run_dir, sources, base, args.tolerance, out_path)
 
 
